@@ -1,20 +1,18 @@
 package shell
 
 import (
-	"github.com/api-go/cast"
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"os/signal"
-	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"github.com/api-go/cast"
 )
 
 // CommandResult 封装命令执行后的输出与错误状态
@@ -79,16 +77,17 @@ func Run(name string, args []string, opts *Options) (*CommandResult, error) {
 		if opts.Stdin != nil {
 			cmd.Stdin = opts.Stdin
 		}
-		if opts.CatchSignal {
-			setupSignalHandling(cmd)
+	}
+
+	configureProcess(cmd)
+
+	err := cmd.Start()
+	if err == nil {
+		if opts != nil && opts.CatchSignal {
+			defer setupSignalHandling(cmd.Process)()
 		}
+		err = cmd.Wait()
 	}
-
-	if runtime.GOOS != "windows" {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	}
-
-	err := cmd.Run()
 
 	res := &CommandResult{
 		Stdout:     stdout.Bytes(),
@@ -215,29 +214,27 @@ func RunCommand(command string, opts *Options) (*CommandResult, error) {
 	return Run(args[0], args[1:], opts)
 }
 
-func setupSignalHandling(cmd *exec.Cmd) {
+func setupSignalHandling(process *os.Process) func() {
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	done := make(chan struct{})
+	signal.Notify(sigCh, processSignals...)
 	go func() {
-		sig := <-sigCh
-		if cmd.Process != nil {
-			if runtime.GOOS == "windows" {
-				_ = cmd.Process.Kill()
-			} else {
-				pgid, err := syscall.Getpgid(cmd.Process.Pid)
-				if err == nil {
-					_ = syscall.Kill(-pgid, sig.(syscall.Signal))
-				}
-			}
+		select {
+		case sig := <-sigCh:
+			forwardProcessSignal(process, sig)
+		case <-done:
 		}
 	}()
+	return func() {
+		signal.Stop(sigCh)
+		close(done)
+	}
 }
 
 // Process represents a running command started by Start.
 // It provides methods to manage the subprocess lifecycle and I/O.
 type Process struct {
 	cmd       *exec.Cmd
-	pgid      int
 	stdin     io.WriteCloser
 	stdoutBuf bytes.Buffer
 	stderrBuf bytes.Buffer
@@ -281,9 +278,7 @@ func Start(name string, args []string, opts *Options) (*Process, error) {
 		return nil, err
 	}
 
-	if runtime.GOOS != "windows" {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	}
+	configureProcess(cmd)
 
 	if err := cmd.Start(); err != nil {
 		stdinW.Close()
@@ -292,7 +287,6 @@ func Start(name string, args []string, opts *Options) (*Process, error) {
 
 	p := &Process{
 		cmd:   cmd,
-		pgid:  cmd.Process.Pid,
 		stdin: stdinW,
 		done:  make(chan struct{}),
 	}
@@ -343,12 +337,16 @@ func Start(name string, args []string, opts *Options) (*Process, error) {
 		}
 	}()
 
+	var stopSignals func()
 	if opts != nil && opts.CatchSignal {
-		setupSignalHandling(cmd)
+		stopSignals = setupSignalHandling(cmd.Process)
 	}
 
 	go func() {
 		cmd.Wait()
+		if stopSignals != nil {
+			stopSignals()
+		}
 		stdinW.Close()
 		close(p.done)
 	}()
@@ -357,13 +355,13 @@ func Start(name string, args []string, opts *Options) (*Process, error) {
 }
 
 // Kill terminates the process group and waits until the child is reaped.
-// It allows up to two seconds for graceful shutdown before sending SIGKILL.
+// On Unix it allows two seconds for graceful shutdown. Windows terminates the direct child immediately.
 func (p *Process) Kill() error {
 	return p.KillWithTimeout(2 * time.Second)
 }
 
-// KillWithTimeout terminates the process group and waits for every process in
-// that group to exit before returning.
+// KillWithTimeout uses grace for Unix process-group shutdown and waits for exit.
+// Windows terminates and waits for the direct child immediately.
 func (p *Process) KillWithTimeout(grace time.Duration) error {
 	p.killMu.Lock()
 	defer p.killMu.Unlock()
@@ -371,47 +369,7 @@ func (p *Process) KillWithTimeout(grace time.Duration) error {
 	if p.cmd.Process == nil {
 		return nil
 	}
-	if runtime.GOOS == "windows" {
-		if err := p.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
-			return err
-		}
-		p.waitDone(-1)
-		return nil
-	}
-	pgid := p.pgid
-	var err error
-	if err = syscall.Kill(-pgid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return err
-	}
-	if p.waitProcessGroup(pgid, grace) {
-		return nil
-	}
-	if err = syscall.Kill(-pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return err
-	}
-	p.waitDone(-1)
-	if !p.waitProcessGroup(pgid, 2*time.Second) {
-		return fmt.Errorf("process group %d did not exit after SIGKILL", pgid)
-	}
-	return nil
-}
-
-func (p *Process) waitProcessGroup(pgid int, timeout time.Duration) bool {
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		groupGone := errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH)
-		if groupGone && p.waitDone(0) {
-			return true
-		}
-		select {
-		case <-ticker.C:
-		case <-deadline.C:
-			return false
-		}
-	}
+	return p.kill(grace)
 }
 
 func (p *Process) waitDone(timeout time.Duration) bool {
