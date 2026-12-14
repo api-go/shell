@@ -5,7 +5,7 @@
 ## 核心设计哲学
 
 - **语义对齐**: 针对 Shell 交互行为（如 `|` 管道，`&&` 短路逻辑）进行语义一致性实现。
-- **安全优先**: 默认支持进程组管理 (`pgid`)，确保中断信号能精准传播至整个命令链条，避免产生僵尸进程。
+- **安全优先**: Unix 使用进程组转发信号。Windows 使用直接子进程进行生命周期管理。
 - **内存透明**: 通过 `bytes.Buffer` 和流式 IO 接口管理大规模输出，避免内存溢出风险。
 
 ## API 指南
@@ -29,7 +29,7 @@
 - **`Options`**: 配置执行行为
   - `Env []string`: 环境变量增量
   - `Stdin io.Reader`: 自定义输入源
-  - `CatchSignal bool`: 是否开启信号捕获，确保进程树生命周期一致
+  - `CatchSignal bool`: 是否捕获并处理系统信号。Windows 捕获 `os.Interrupt` 后终止直接子进程
   - `Timeout time.Duration`: 执行超时限制
   - `Dir string`: 设置工作目录
   - `Verbose bool`: 是否开启详细执行日志（终端高亮输出）
@@ -47,12 +47,15 @@
 - **`RunCommand(command string, opts *Options) (*CommandResult, error)`**: 支持解析 `|` 管道与 `&&` 短路逻辑的复合命令执行。
 - **`Pipeline(commands [][]string, opts *Options) (*CommandResult, error)`**: 执行多命令并行管道，高性能 IO 传输。
 
+- **`InteractiveRun(name string, args []string) error`** 直接连接终端标准输入、输出和错误流。
+- **`PipelineCommands(commands []string, opts *Options) (*CommandResult, error)`** 将命令字符串列表作为管道运行。
+
 ### 异步进程管理 (Start)
 
 #### 数据结构
 - **`Process`**: 代表由 `Start` 启动的运行中命令
-  - `Kill() error`: 使用默认两秒期限并发安全地终止进程组
-  - `KillWithTimeout(grace time.Duration) error`: 使用调用方指定的优雅期限终止并等待完整进程组
+  - `Kill() error`: 并发安全地终止进程。Unix 使用两秒优雅期限，Windows 立即终止并等待直接子进程
+  - `KillWithTimeout(grace time.Duration) error`: Unix 使用指定的优雅期限终止并等待进程组。Windows 立即终止并等待直接子进程
   - `Read(data []byte) (int, error)`: 读取缓冲的 stdout 数据（上限 512KB，超出丢弃旧数据）
   - `Write(data []byte) (int, error)`: 向进程 stdin 写入数据
   - `Check() error`: 检查进程是否仍在运行，已退出则返回错误

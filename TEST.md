@@ -1,5 +1,12 @@
 # 测试报告 (shell)
 
+## v1.5.10 验证
+
+- `GOWORK=off go test -v ./...`、`GOWORK=off go test -bench=. ./...` 和 `go mod verify` 在 macOS 通过。当前无 Benchmark 用例。
+- Windows amd64 和 arm64 测试二进制交叉编译通过。Windows 原生执行尚未验证。
+- 使用临时 modfile 显式替换 `log` 的 `shell` 依赖后，`log` 全部包通过 Windows amd64 交叉构建。
+- `getExports` 不在工作区，使用 `GOWORK=off go doc` 和导出源码核对 API。
+
 ## v1.5.8 验证
 - 验证 `KillWithTimeout` 等待完整进程组并遵守自定义优雅期限。
 - `go test -v ./...` 与 `go test -bench=. ./...` 通过。
